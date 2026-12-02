@@ -6,11 +6,11 @@ CURRENT_VERSION=v$(echo $INFO | jq -er .VRSCversion); exit_2=$?
 if (( $exit_1 || $exit_2 )); then exit 1; fi
 
 LATEST_RELEASE=$(curl -s $LATEST_RELEASE_URL); exit_1=$?
-LATEST_VERSION=$(echo -E $LATEST_RELEASE | jq -er .tag_name); exit_2=$?
+LATEST_VERSION=$(echo -E "$LATEST_RELEASE" | jq -er .tag_name); exit_2=$?
 if (( $exit_1 || $exit_2 ))
 then
   SUBJECT="verus-cli failed to get latest release"
-  BODY="Failed to get the latest release of verus-cli.\n\n$(echo $LATEST_RELEASE)"
+  BODY="Failed to get the latest release of verus-cli.\n\n$(echo -E "$LATEST_RELEASE")"
   _verus_email "$SUBJECT" "$BODY"
 
   exit 1
@@ -22,35 +22,101 @@ SUBJECT="verus-cli update available"
 BODY="There is a new version of verus-cli available!\n\nGoing to update from version $CURRENT_VERSION to version $LATEST_VERSION."
 _verus_email "$SUBJECT" "$BODY"
 
-cd $HOME_DIR || exit 1
-ARCHIVE_FILE="Verus-CLI-Linux-$LATEST_VERSION-arm64"
-DOWNLOAD_LINK=$(echo $LATEST_RELEASE | jq -r '.assets[] | select(.name|test("Linux.*arm64")) | .browser_download_url')
-wget -q $DOWNLOAD_LINK
-tar xzf $ARCHIVE_FILE.tgz
-SIGNATURE_FILE="$ARCHIVE_FILE.tar.gz.signature.txt"
-ARCHIVE_VALID=$(verus verifyfile "$(cat $SIGNATURE_FILE | jq -r .signer)" "$(cat $SIGNATURE_FILE | jq -r .signature)" $HOME_DIR/$ARCHIVE_FILE.tar.gz)
+# Sends an email that says why the update failed, then stops the script.
+# $1: one-line reason, $2: optional details (command output, file contents, ...)
+function _update_failed() {
+  local reason="$1"
+  local details="$2"
 
-if [[ $ARCHIVE_VALID != true ]]
-then
   SUBJECT="verus-cli failed to update"
-  BODY="Failed to update verus-cli due to invalid archive."
+  BODY="Failed to update verus-cli from version $CURRENT_VERSION to version $LATEST_VERSION.\n\nReason: $reason"
+  if [[ -n $details ]]; then BODY="$BODY\n\n$details"; fi
   _verus_email "$SUBJECT" "$BODY"
 
   exit 1
+}
+
+# Download and extract in a fresh directory, so files left behind by an earlier
+# failed run can never be picked up. It is removed when the script exits.
+WORK_DIR=$(mktemp -d "$HOME_DIR/.verus-update.XXXXXX") || _update_failed "Could not create a work directory in $HOME_DIR."
+trap 'rm -rf "$WORK_DIR"' EXIT
+cd "$WORK_DIR" || _update_failed "Could not enter work directory $WORK_DIR."
+
+ASSET_FILTER='[.assets[] | select(.name | test("Linux.*arm64.*\\.tgz$"))][0]'
+ASSET_NAME=$(echo -E "$LATEST_RELEASE" | jq -r "$ASSET_FILTER.name // empty")
+DOWNLOAD_LINK=$(echo -E "$LATEST_RELEASE" | jq -r "$ASSET_FILTER.browser_download_url // empty")
+if [[ -z $ASSET_NAME || -z $DOWNLOAD_LINK ]]
+then
+  _update_failed "Release $LATEST_VERSION has no Linux arm64 .tgz download." \
+    "Available assets:\n$(echo -E "$LATEST_RELEASE" | jq -r '.assets[].name')"
 fi
 
-tar xzf $ARCHIVE_FILE.tar.gz
-rm -rf $ARCHIVE_FILE*
+ARCHIVE_FILE="${ASSET_NAME%.tgz}"
+SIGNATURE_FILE="$ARCHIVE_FILE.tar.gz.signature.txt"
+
+OUTPUT=$(wget -nv -O "$ASSET_NAME" "$DOWNLOAD_LINK" 2>&1); STATUS=$?
+if (( STATUS ))
+then
+  _update_failed "Downloading $ASSET_NAME failed (wget exit code $STATUS)." \
+    "URL: $DOWNLOAD_LINK\n\nwget output:\n$OUTPUT"
+fi
+
+OUTPUT=$(tar xzf "$ASSET_NAME" 2>&1); STATUS=$?
+if (( STATUS ))
+then
+  _update_failed "Extracting $ASSET_NAME failed (tar exit code $STATUS)." \
+    "Downloaded file: $(ls -l "$ASSET_NAME" 2>&1)\n\ntar output:\n$OUTPUT"
+fi
+
+for FILE in "$ARCHIVE_FILE.tar.gz" "$SIGNATURE_FILE"
+do
+  if [[ ! -f $FILE ]]
+  then
+    _update_failed "$FILE is missing from $ASSET_NAME." \
+      "Contents of $ASSET_NAME:\n$(tar tzf "$ASSET_NAME" 2>&1)"
+  fi
+done
+
+SIGNER=$(jq -er .signer "$SIGNATURE_FILE" 2>&1); exit_1=$?
+SIGNATURE=$(jq -er .signature "$SIGNATURE_FILE" 2>&1); exit_2=$?
+if (( $exit_1 || $exit_2 ))
+then
+  _update_failed "Could not read the signer and signature from $SIGNATURE_FILE." \
+    "Contents of $SIGNATURE_FILE:\n$(cat "$SIGNATURE_FILE")\n\njq output:\n$SIGNER\n$SIGNATURE"
+fi
+
+OUTPUT=$(verus verifyfile "$SIGNER" "$SIGNATURE" "$WORK_DIR/$ARCHIVE_FILE.tar.gz" 2>&1); STATUS=$?
+if [[ $OUTPUT != true ]]
+then
+  if [[ $OUTPUT == false ]]
+  then
+    REASON="The signature does not match $ARCHIVE_FILE.tar.gz (verifyfile returned false)."
+  else
+    REASON="verus verifyfile could not check the signature of $ARCHIVE_FILE.tar.gz."
+  fi
+
+  _update_failed "$REASON" \
+    "verifyfile exit code: $STATUS\nverifyfile output:\n$OUTPUT\n\nSigner: $SIGNER\nSignature: $SIGNATURE\nFile: $(ls -l "$ARCHIVE_FILE.tar.gz" 2>&1)\nSHA-256: $(sha256sum "$ARCHIVE_FILE.tar.gz" 2>&1 | cut -d' ' -f1)\nDownloaded from: $DOWNLOAD_LINK"
+fi
+
+OUTPUT=$(tar xzf "$ARCHIVE_FILE.tar.gz" 2>&1); STATUS=$?
+if (( STATUS )) || [[ ! -d verus-cli ]]
+then
+  _update_failed "Extracting $ARCHIVE_FILE.tar.gz did not produce a verus-cli directory." \
+    "tar exit code: $STATUS\n\ntar output:\n$OUTPUT\n\nContents of $ARCHIVE_FILE.tar.gz:\n$(tar tzf "$ARCHIVE_FILE.tar.gz" 2>&1 | head -20)"
+fi
+
+cd "$HOME_DIR" || _update_failed "Could not enter $HOME_DIR."
 rm -rf .verus-cli.old
 
 _verus_stop
 
 mv .verus-cli .verus-cli.old
-mv verus-cli .verus-cli
+mv "$WORK_DIR/verus-cli" .verus-cli
 
 _verus_start
 _verus_wait_for_available
 
 SUBJECT="verus-cli has been updated"
-BODY="Successfully updated verus-cli from version $CURRENT_VERSION to version $LATEST_VERSION.\n\n$(echo $LATEST_RELEASE | jq -r .body)"
+BODY="Successfully updated verus-cli from version $CURRENT_VERSION to version $LATEST_VERSION.\n\n$(echo -E "$LATEST_RELEASE" | jq -r .body)"
 _verus_email "$SUBJECT" "$BODY"
