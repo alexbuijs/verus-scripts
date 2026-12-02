@@ -85,18 +85,28 @@ then
     "Contents of $SIGNATURE_FILE:\n$(cat "$SIGNATURE_FILE")\n\njq output:\n$SIGNER\n$SIGNATURE"
 fi
 
-OUTPUT=$(verus verifyfile "$SIGNER" "$SIGNATURE" "$WORK_DIR/$ARCHIVE_FILE.tar.gz" 2>&1); STATUS=$?
+ARCHIVE_HASH=$(sha256sum "$ARCHIVE_FILE.tar.gz" | cut -d' ' -f1)
+if [[ ! $ARCHIVE_HASH =~ ^[0-9a-f]{64}$ ]]
+then
+  _update_failed "Could not compute the SHA-256 hash of $ARCHIVE_FILE.tar.gz." \
+    "sha256sum output:\n$(sha256sum "$ARCHIVE_FILE.tar.gz" 2>&1)"
+fi
+
+# verifyhash checks the same signature as verifyfile, but takes the file's
+# SHA-256 hash instead of a path. verifyfile only works when verusd runs with
+# -enablefileencryption, which is off by default.
+OUTPUT=$(verus verifyhash "$SIGNER" "$SIGNATURE" "$ARCHIVE_HASH" 2>&1); STATUS=$?
 if [[ $OUTPUT != true ]]
 then
   if [[ $OUTPUT == false ]]
   then
-    REASON="The signature does not match $ARCHIVE_FILE.tar.gz (verifyfile returned false)."
+    REASON="The signature does not match $ARCHIVE_FILE.tar.gz (verifyhash returned false)."
   else
-    REASON="verus verifyfile could not check the signature of $ARCHIVE_FILE.tar.gz."
+    REASON="verus verifyhash could not check the signature of $ARCHIVE_FILE.tar.gz."
   fi
 
   _update_failed "$REASON" \
-    "verifyfile exit code: $STATUS\nverifyfile output:\n$OUTPUT\n\nSigner: $SIGNER\nSignature: $SIGNATURE\nFile: $(ls -l "$ARCHIVE_FILE.tar.gz" 2>&1)\nSHA-256: $(sha256sum "$ARCHIVE_FILE.tar.gz" 2>&1 | cut -d' ' -f1)\nDownloaded from: $DOWNLOAD_LINK"
+    "verifyhash exit code: $STATUS\nverifyhash output:\n$OUTPUT\n\nSigner: $SIGNER\nSignature: $SIGNATURE\nFile: $(ls -l "$ARCHIVE_FILE.tar.gz" 2>&1)\nSHA-256: $ARCHIVE_HASH\nDownloaded from: $DOWNLOAD_LINK"
 fi
 
 OUTPUT=$(tar xzf "$ARCHIVE_FILE.tar.gz" 2>&1); STATUS=$?
