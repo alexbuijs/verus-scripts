@@ -25,6 +25,16 @@ format() {
   esac
 }
 
+# jq prints small numbers in scientific notation (0.000003 becomes 3e-06),
+# which GNU bc can't read. Rewrite those in plain decimal notation.
+decimal() {
+  if [[ $1 == *[eE]* ]]; then
+    LC_ALL=C printf '%.12f' "$1"
+  else
+    echo "$1"
+  fi
+}
+
 # Get VRSC prices from CoinGecko
 get_coingecko_prices() {
   local response=$(curl -s "$COINGECKO_URL")
@@ -59,14 +69,13 @@ staking_enabled=$(echo "$mining_info" | jq -r '.staking')
 connections=$(echo "$info" | jq -r '.connections')
 chain=$(echo "$mining_info" | jq -r '.chain')
 address=$(echo "$addresses" | jq -r '.[] | map(select(.[1] > 0.1)) | select(length > 0) | map("\(.[0]) (\(.[1] | floor))") | join("\n- ")')
-current_reward=$(echo "$block_subsidy" | jq -r '.miner')
-block_fee=$(echo "$mining_info" | jq -r '.averageblockfees')
-staking_supply=$(echo "$mining_info" | jq -r '.stakingsupply')
+current_reward=$(decimal "$(echo "$block_subsidy" | jq -r '.miner')")
+block_fee=$(decimal "$(echo "$mining_info" | jq -r '.averageblockfees')")
+staking_supply=$(decimal "$(echo "$mining_info" | jq -r '.stakingsupply')")
 
 # Querying price data
 eur_per_vrsc=0
 usd_per_vrsc=0
-balance_in_eur=0
 
 if [[ "$NO_CONVERSION" == false ]]; then
   if [[ "$APPROXIMATE_CONVERSION" == true ]]; then
@@ -75,7 +84,6 @@ if [[ "$NO_CONVERSION" == false ]]; then
     if [[ $? -eq 0 ]]; then
       eur_per_vrsc=$(echo "$prices" | cut -d' ' -f1)
       usd_per_vrsc=$(echo "$prices" | cut -d' ' -f2)
-      balance_in_eur=$(echo "$balance * $eur_per_vrsc" | bc -l)
     fi
   else
     # Use CoinMarketCap for accurate conversion (requires API key)
@@ -84,20 +92,20 @@ if [[ "$NO_CONVERSION" == false ]]; then
       eur_per_vrsc=$(echo "$cmc" | jq -r '.data.VRSC[0].quote.EUR.price')
       cmc_usd=$(curl -s -H "X-CMC_PRO_API_KEY: $CMC_API_KEY" -d "symbol=VRSC" -G "$CMC_URL")
       usd_per_vrsc=$(echo "$cmc_usd" | jq -r '.data.VRSC[0].quote.USD.price')
-      balance_in_eur=$(echo "$balance * $eur_per_vrsc" | bc -l)
     else
       # Fall back to CoinGecko if no API key
       prices=$(get_coingecko_prices)
       if [[ $? -eq 0 ]]; then
         eur_per_vrsc=$(echo "$prices" | cut -d' ' -f1)
         usd_per_vrsc=$(echo "$prices" | cut -d' ' -f2)
-        balance_in_eur=$(echo "$balance * $eur_per_vrsc" | bc -l)
       fi
     fi
   fi
 fi
+eur_per_vrsc=$(decimal "$eur_per_vrsc")
 
 # Calculations
+balance_in_eur=$(echo "$balance * $eur_per_vrsc" | bc -l)
 eur_per_reward=$(echo "$current_reward * $eur_per_vrsc" | bc -l)
 expected_vrsc_per_day=$(echo "$balance * ($current_reward + $block_fee) * 720 / $staking_supply" | bc -l)
 expected_days_per_reward=$(echo "$current_reward / $expected_vrsc_per_day" | bc -l)
